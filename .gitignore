@@ -1,0 +1,5 @@
+.env
+*.db
+*.sqlite*
+sample.json
+__pycache__/

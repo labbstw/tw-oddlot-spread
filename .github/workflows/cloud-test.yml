@@ -1,0 +1,29 @@
+name: cloud-test
+
+# 手動執行的連線測試，沒有排程。
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: '測試幾分鐘'
+        default: '5'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install requests
+      - run: python cloud_test.py
+        env:
+          MINUTES: ${{ github.event.inputs.minutes || '5' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: sample, path: sample.json, if-no-files-found: ignore}
