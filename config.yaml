@@ -1,0 +1,53 @@
+# 台股整股 vs 盤中零股 價差偵測 — 設定檔
+# 只做報價紀錄與離線分析，本專案沒有任何登入或下單功能。
+
+# 最多同時觀察的檔數，超過時啟動會警告，只取前面的檔數
+max_symbols: 10
+
+# code / name / type（etf、stock、preferred）；enabled: false 表示不抓
+# market: tse（上市）或 otc（上櫃），省略時視為 tse
+symbols:
+  - {code: "0050",   name: 元大台灣50,     type: etf,       enabled: true}
+  - {code: "0056",   name: 元大高股息,     type: etf,       enabled: true}
+  - {code: "00878",  name: 國泰永續高股息, type: etf,       enabled: true}
+  - {code: "2881",   name: 富邦金,         type: stock,     enabled: true}
+  - {code: "2882",   name: 國泰金,         type: stock,     enabled: true}
+  - {code: "2891",   name: 中信金,         type: stock,     enabled: true}
+  - {code: "2886",   name: 兆豐金,         type: stock,     enabled: true}
+  # 特別股：高風險、賣不掉機率高
+  - {code: "2882B",  name: 國泰金乙特,     type: preferred, enabled: true}
+  - {code: "2881B",  name: 富邦金乙特,     type: preferred, enabled: true}
+  - {code: "2891B",  name: 中信金乙特,     type: preferred, enabled: true}
+
+# 報價收集（台灣時間）
+collector:
+  base_url: https://mis.twse.com.tw/stock/api
+  interval_seconds: 5
+  start: "08:58"
+  end: "13:31"
+  holiday_check: "09:20"      # 到這個時間仍沒有當天報價，就判定休市
+  timeout_seconds: 4
+  max_backoff_seconds: 60     # 連續失敗時，重試間隔最多拉長到這裡
+  flush_seconds: 2            # 寫入執行緒多久批次寫一次
+
+# 費用（analyzer 使用）
+fees:
+  commission_rate: 0.001425
+  broker_discount: 0.28        # 2.8 折，請改成實際值
+  min_fee_lot: 20              # 整股每筆最低手續費（元）
+  min_fee_odd: 1               # 零股每筆最低手續費（元）
+  tax_rate:                    # 賣出時課徵
+    stock: 0.003
+    preferred: 0.003
+    etf: 0.001
+
+# 保守假設（analyzer 使用）
+assumptions:
+  trade_shares: 1000
+  odd_max_shares_per_order: 999   # 1000 股至少要拆 2 筆零股委託，最低手續費要算 2 次
+  exclude_open_minutes: 5
+  exclude_close_minutes: 5
+  exclude_exdiv_days: 1
+  leg_lag_snapshots: 1
+  stress_lag_snapshots: 2
+  unsold_haircut: 0.97            # 賣不掉的股數以「整股買價 × 此折數」估值

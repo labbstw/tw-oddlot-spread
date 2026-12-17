@@ -1,0 +1,70 @@
+name: collect
+
+# 每個交易日收集整股與盤中零股五檔，壓縮後存到 Release "data"。
+# GitHub 排程常會延遲，所以提早啟動，程式會自己等到開盤。
+on:
+  schedule:
+    - cron: '47 23 * * 0-4'   # 台灣 07:47（週一到週五）
+    - cron: '27 0 * * 1-5'    # 台灣 08:27，備援：前一個還在跑就排隊，收盤後啟動會直接結束
+    - cron: '17 2 * * 1-5'    # 台灣 10:17，備援：前面中途失敗時接手
+  workflow_dispatch:
+    inputs:
+      test_minutes:
+        description: '測試用：立刻收集幾分鐘（留空＝正常收到收盤）'
+        default: ''
+        required: false
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # 上傳 Release
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PYTHONUNBUFFERED: '1'
+      TEST_MINUTES: ${{ github.event.inputs.test_minutes }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r requirements.txt
+      - run: python test_collector.py
+
+      - name: 收集（每 30 分鐘先存一次檔）
+        run: |
+          gh release view data >/dev/null 2>&1 || gh release create data --title data --notes "每日報價資料庫（SQLite, gzip）"
+          if [ -n "$TEST_MINUTES" ]; then
+            python collector.py --minutes "$TEST_MINUTES" --allow-stale &
+          else
+            python collector.py --one-day --max-minutes 345 &
+          fi
+          pid=$!
+          n=0
+          while kill -0 $pid 2>/dev/null; do
+            sleep 10
+            n=$((n + 1))
+            if [ $((n % 180)) -eq 0 ] && ls data/*.db >/dev/null 2>&1; then
+              (python dbtool.py pack && gh release upload data data/*.db.gz --clobber) || echo "這次存檔失敗，下次再試"
+            fi
+          done
+          wait $pid
+
+      - name: 最後存檔
+        if: always()
+        run: |
+          if ls data/*.db >/dev/null 2>&1; then
+            python dbtool.py pack
+            for i in 1 2 3; do gh release upload data data/*.db.gz --clobber && break; sleep 20; done
+          fi
+          python dbtool.py status | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: log, path: data/collector.log, if-no-files-found: ignore}
