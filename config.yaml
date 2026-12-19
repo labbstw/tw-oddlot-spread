@@ -26,8 +26,14 @@ collector:
   start: "08:58"
   end: "13:31"
   holiday_check: "09:20"      # 到這個時間仍沒有當天報價，就判定休市
-  timeout_seconds: 4
-  max_backoff_seconds: 60     # 連續失敗時，重試間隔最多拉長到這裡
+  timeout_seconds: 3
+  retry_delay_seconds: 0.5    # 失敗時同一輪重試一次
+  max_backoff_seconds: 15     # 整股、零股都連續失敗 1 分鐘以上，才放慢到這個間隔
+  # 雲端接力：GitHub 排程常延遲好幾小時，所以前一晚就啟動，每個執行最多等 wait_limit 分鐘就交棒，
+  # 到 handoff 時交給新的執行（6 小時上限從頭算），由它收到收盤
+  handoff: "07:45"
+  wait_limit_minutes: 330
+  relay_max_hours: 14         # 離下一個交易日的 handoff 超過這麼久就不接力（週五晚上、週末）
   flush_seconds: 2            # 寫入執行緒多久批次寫一次
 
 # 費用（analyzer 使用）

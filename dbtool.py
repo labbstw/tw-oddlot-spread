@@ -23,6 +23,14 @@ def clock(ms):
     return datetime.fromtimestamp(ms / 1000, TPE).strftime('%m-%d %H:%M:%S') if ms else '-'
 
 
+def lag_seconds(con):
+    """零股快照收到的時間減去證交所資料時間（秒）。"""
+    for ts, t in con.execute("SELECT ts_ms, exch_time FROM snapshots WHERE kind = 'odd' AND exch_time LIKE '__:__:__'"):
+        d = datetime.fromtimestamp(ts / 1000, TPE)
+        h, m, s = map(int, t.split(':'))
+        yield (d - d.replace(hour=h, minute=m, second=s, microsecond=0)).total_seconds()
+
+
 def databases():
     return sorted(DATA.glob('oddlot_*.db'))
 
@@ -45,13 +53,20 @@ def status(args):
         bad = con.execute('SELECT COUNT(*) FROM polls WHERE ok = 0').fetchone()[0]
         polls = con.execute('SELECT COUNT(*) FROM polls').fetchone()[0]
         gap = max((b - a for a, b in zip(ok, ok[1:])), default=0) / 1000
+        try:
+            stale = con.execute('SELECT SUM(n_stale) FROM polls').fetchone()[0] or 0
+        except sqlite3.OperationalError:
+            stale = '-'                  # 2026-12-18 以前的資料沒有這個欄位
+        lags = sorted(lag_seconds(con))
+        lag = f'{lags[len(lags) // 2]:.0f} 秒' if lags else '-'
         days.append((f.name, f.stat().st_size / 1e6, n, polls, bad, clock(ok[0]) if ok else '-',
-                     clock(ok[-1]) if ok else '-', gap))
+                     clock(ok[-1]) if ok else '-', gap, stale, lag))
         con.close()
     print(f'資料庫 {len(files)} 個，共 {sum(d[1] for d in days):.1f} MB，快照 {total:,} 筆\n')
-    print('| 檔案 | MB | 快照 | 抓取次數 | 失敗 | 開始 | 結束 | 零股最大間隔 |\n|---|---|---|---|---|---|---|---|')
+    print('| 檔案 | MB | 快照 | 抓取次數 | 失敗 | 丟棄舊報價 | 開始 | 結束 | 零股最大間隔 | 零股延遲中位數 |\n'
+          '|---|---|---|---|---|---|---|---|---|---|')
     for d in days[-args.days:]:
-        print(f'| {d[0]} | {d[1]:.1f} | {d[2]:,} | {d[3]:,} | {d[4]} | {d[5]} | {d[6]} | {d[7]:.1f} 秒 |')
+        print(f'| {d[0]} | {d[1]:.1f} | {d[2]:,} | {d[3]:,} | {d[4]} | {d[8]} | {d[5]} | {d[6]} | {d[7]:.1f} 秒 | {d[9]} |')
     print('\n| 代號 | 整股筆數 | 零股筆數 | 最近一筆 |\n|---|---|---|---|')
     for code, item in sorted(per_code.items()):
         print(f"| {code} | {item['whole']:,} | {item['odd']:,} | {clock(item['last'])} |")

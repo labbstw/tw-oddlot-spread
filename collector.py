@@ -33,12 +33,13 @@ CREATE TABLE IF NOT EXISTS snapshots(
 CREATE INDEX IF NOT EXISTS ix_snap ON snapshots(code, kind, ts_ms);
 CREATE TABLE IF NOT EXISTS polls(
   id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, kind TEXT NOT NULL, ok INTEGER NOT NULL,
-  latency_ms INTEGER, n_codes INTEGER, server_time TEXT, error TEXT);
+  latency_ms INTEGER, n_codes INTEGER, server_time TEXT, n_stale INTEGER, error TEXT);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
 SNAP_SQL = (f"INSERT INTO snapshots(ts_ms, code, kind, exch_date, exch_time, {', '.join(DATA_COLS)}) "
             f"VALUES ({', '.join('?' * (5 + len(DATA_COLS)))})")
-POLL_SQL = 'INSERT INTO polls(ts_ms, kind, ok, latency_ms, n_codes, server_time, error) VALUES (?,?,?,?,?,?,?)'
+POLL_SQL = ('INSERT INTO polls(ts_ms, kind, ok, latency_ms, n_codes, server_time, n_stale, error) '
+            'VALUES (?,?,?,?,?,?,?,?)')
 log = logging.getLogger('collector')
 
 
@@ -139,17 +140,24 @@ class Feed:
         self.base, self.timeout = c['base_url'].rstrip('/'), c['timeout_seconds']
         self.codes = [s['code'] for s in symbols]
         self.ex_ch = '|'.join(f"{s.get('market', 'tse')}_{s['code']}.tw" for s in symbols)
-        self.reconnect()
+        self.sessions = {}
 
-    def reconnect(self):
-        self.session = requests.Session()
-        self.session.headers['User-Agent'] = 'Mozilla/5.0'
+    def reconnect(self, kind):
+        self.sessions.pop(kind, None)
 
     def fetch(self, kind):
-        r = self.session.get(f'{self.base}/{ENDPOINT[kind]}', timeout=self.timeout,
-                             params={'ex_ch': self.ex_ch, 'json': 1, 'delay': 0})
+        if kind not in self.sessions:
+            s = requests.Session()
+            s.headers['User-Agent'] = 'Mozilla/5.0'
+            self.sessions[kind] = s
+        # _ 參數和官方網頁一樣帶毫秒時間，避免拿到快取
+        r = self.sessions[kind].get(f'{self.base}/{ENDPOINT[kind]}', timeout=self.timeout, params={
+            'ex_ch': self.ex_ch, 'json': 1, 'delay': 0, '_': int(time.time() * 1000)})
         r.raise_for_status()
-        data = r.json()
+        try:
+            data = r.json()
+        except ValueError:
+            raise ValueError(f'回應不是 JSON：{r.text[:60]!r}') from None
         rows = {x['c']: x for x in data.get('msgArray') or [] if x.get('c') in self.codes}
         if not rows:
             raise ValueError(f"沒有報價，rtcode={data.get('rtcode')} {data.get('rtmessage')}")
@@ -168,10 +176,68 @@ def wait_until(target):
         time.sleep(min(left, 30))
 
 
+class Collector:
+    """一輪抓整股與零股各一次。失敗會在同一輪重試一次，只寫入比上一筆新、而且有變動的報價。"""
+
+    def __init__(self, cfg, symbols, writer, allow_stale):
+        self.c, self.writer, self.allow_stale = cfg['collector'], writer, allow_stale
+        self.feed = Feed(cfg, symbols)
+        self.today = now().strftime('%Y%m%d')
+        self.last, self.last_time, self.missing = {}, {}, set()
+        self.fail_streak = {k: 0 for k in ENDPOINT}
+        self.seen_today = allow_stale
+
+    def poll(self, kind, deadline):
+        for attempt in (1, 2):
+            t0, ts_ms = time.monotonic(), int(time.time() * 1000)
+            try:
+                rows, server_time = self.feed.fetch(kind)
+            except (requests.RequestException, ValueError, TypeError, AttributeError) as e:
+                msg = f'{type(e).__name__}: {e}'
+                self.writer.q.put(('poll', (ts_ms, kind, 0, int((time.monotonic() - t0) * 1000), 0, None, 0,
+                                            msg[:300])))
+                self.feed.reconnect(kind)
+                if attempt == 1 and time.monotonic() + self.c['retry_delay_seconds'] + 1 < deadline:
+                    time.sleep(self.c['retry_delay_seconds'])
+                    continue
+                return False, msg
+            # 用收到回應的時間當快照時間：在這之前我們還看不到這筆報價
+            ts_ms = int(time.time() * 1000)
+            stale = self.store(kind, rows, ts_ms)
+            self.writer.q.put(('poll', (ts_ms, kind, 1, int((time.monotonic() - t0) * 1000), len(rows),
+                                        server_time, stale, None)))
+            return True, None
+
+    def store(self, kind, rows, ts_ms):
+        stale = 0
+        for code in self.feed.codes:
+            key = (kind, code)
+            if code not in rows:
+                if key not in self.missing:
+                    self.missing.add(key)
+                    log.warning('%s %s 沒有報價', kind, code)
+                continue
+            self.missing.discard(key)
+            x = rows[code]
+            if x.get('d') == self.today:
+                self.seen_today = True
+            elif not self.allow_stale:
+                continue                      # 前一交易日的舊資料，不寫入
+            stamp = (x.get('d') or '', x.get('t') or '')
+            if stamp < self.last_time.get(key, ('', '')):
+                stale += 1                    # 比已收到的還舊（網站不同主機的版本不一致），丟掉
+                continue
+            self.last_time[key] = stamp
+            values = parse_row(x)
+            if self.last.get(key) != values:
+                self.last[key] = values
+                self.writer.q.put(('snap', (ts_ms, code, kind, x.get('d'), x.get('t')) + values))
+        return stale
+
+
 def collect(cfg, symbols, path, end, allow_stale=False):
     """收集到 end 為止。回傳 'closed'（正常結束）或 'holiday'（休市）。"""
     c = cfg['collector']
-    today = now().strftime('%Y%m%d')
     holiday_at = at(now(), c['holiday_check'])
     path.parent.mkdir(parents=True, exist_ok=True)
     writer = Writer(path, {
@@ -179,60 +245,36 @@ def collect(cfg, symbols, path, end, allow_stale=False):
         'interval_seconds': str(c['interval_seconds']), 'qty_unit': 'whole=張, odd=股',
         'run_id': os.environ.get('GITHUB_RUN_ID', 'local')}, c['flush_seconds'])
     writer.start()
-    feed = Feed(cfg, symbols)
-    last, missing, errors, seen_today, result = {}, set(), 0, allow_stale, 'closed'
+    col = Collector(cfg, symbols, writer, allow_stale)
+    result = 'closed'
     log.info('開始收集 %d 檔，寫入 %s', len(symbols), path)
     tick = time.monotonic()
     try:
         while now() < end:
             if writer.failed:
                 raise RuntimeError(f'寫入執行緒已停止：{writer.failed}')
-            failed = False
+            deadline = tick + c['interval_seconds']
+            all_ok = True
             for kind in ENDPOINT:
-                t0, ts_ms = time.monotonic(), int(time.time() * 1000)
-                try:
-                    rows, server_time = feed.fetch(kind)
-                except (requests.RequestException, ValueError, TypeError, AttributeError) as e:
-                    failed = True
-                    writer.q.put(('poll', (ts_ms, kind, 0, int((time.monotonic() - t0) * 1000), 0, None,
-                                           f'{type(e).__name__}: {e}'[:300])))
-                    log.warning('%s 抓取失敗：%s', kind, f'{type(e).__name__}: {e}'[:200])
-                    continue
-                latency = int((time.monotonic() - t0) * 1000)
-                # 用收到回應的時間當快照時間：在這之前我們還看不到這筆報價
-                ts_ms = int(time.time() * 1000)
-                writer.q.put(('poll', (ts_ms, kind, 1, latency, len(rows), server_time, None)))
-                for code in feed.codes:
-                    if code not in rows:
-                        if (kind, code) not in missing:
-                            missing.add((kind, code))
-                            log.warning('%s %s 沒有報價', kind, code)
-                        continue
-                    missing.discard((kind, code))
-                    x = rows[code]
-                    if x.get('d') == today:
-                        seen_today = True
-                    elif not allow_stale:
-                        continue            # 前一交易日的舊資料，不寫入
-                    values = parse_row(x)
-                    if last.get((kind, code)) != values:
-                        last[kind, code] = values
-                        writer.q.put(('snap', (ts_ms, code, kind, x.get('d'), x.get('t')) + values))
+                ok, msg = col.poll(kind, deadline)
+                all_ok &= ok
+                if ok:
+                    if col.fail_streak[kind] >= 3:
+                        log.info('%s 已恢復，先前連續失敗 %d 輪', kind, col.fail_streak[kind])
+                    col.fail_streak[kind] = 0
+                else:
+                    col.fail_streak[kind] += 1
+                    if col.fail_streak[kind] in (3, 12) or col.fail_streak[kind] % 60 == 0:
+                        log.warning('%s 連續失敗 %d 輪：%s', kind, col.fail_streak[kind], msg[:200])
             # 要抓得到報價才能判定休市，連不上時繼續重試
-            if not failed and not seen_today and now() >= holiday_at:
+            if all_ok and not col.seen_today and now() >= holiday_at:
                 log.info('到 %s 仍沒有當天報價，判定休市', c['holiday_check'])
                 result = 'holiday'
                 break
-            if failed:
-                errors += 1
-                wait = min(c['interval_seconds'] * 2 ** min(errors - 1, 6), c['max_backoff_seconds'])
-                feed.reconnect()
-                if errors > 1:
-                    log.warning('連續失敗 %d 次，%d 秒後重新連線', errors, wait)
-            else:
-                if errors:
-                    log.info('已恢復，先前連續失敗 %d 次', errors)
-                errors, wait = 0, c['interval_seconds']
+            # 兩邊都連續失敗 1 分鐘以上才放慢，偶發失敗照常每 5 秒抓
+            wait = c['interval_seconds']
+            if min(col.fail_streak.values()) >= 12:
+                wait = c['max_backoff_seconds']
             tick = max(tick + wait, time.monotonic())
             time.sleep(max(0, min(tick - time.monotonic(), (end - now()).total_seconds())))
     finally:
@@ -241,6 +283,24 @@ def collect(cfg, symbols, path, end, allow_stale=False):
         raise RuntimeError(f'資料沒有完整寫入：{writer.failed}')
     log.info('結束：%s', {'closed': '已到收集結束時間', 'holiday': '休市'}[result])
     return result
+
+
+def plan(at_time, cfg):
+    """雲端接力用：('collect', 0) 現在就收；('wait', 秒) 先等再交棒給下一個執行；('done', 0) 不用跑。
+
+    GitHub 排程常延遲好幾個小時，所以前一晚就開始接力等待，每個執行最多等 wait_limit 分鐘就交棒。
+    """
+    c = cfg['collector']
+    handoff = at(at_time, c['handoff'])
+    if at_time.weekday() < 5 and handoff <= at_time < at(at_time, c['end']):
+        return 'collect', 0
+    nxt = handoff if at_time < handoff else handoff + timedelta(days=1)
+    while nxt.weekday() >= 5:
+        nxt += timedelta(days=1)
+    left = (nxt - at_time).total_seconds()
+    if left > c['relay_max_hours'] * 3600:
+        return 'done', 0
+    return 'wait', int(min(left, c['wait_limit_minutes'] * 60))
 
 
 def db_path(out, day):
@@ -255,7 +315,12 @@ def main():
     ap.add_argument('--max-minutes', type=float, help='程式最多執行幾分鐘（雲端有 6 小時上限）')
     ap.add_argument('--minutes', type=float, help='測試用：立刻收集幾分鐘，不管交易時段')
     ap.add_argument('--allow-stale', action='store_true', help='測試用：接受非當天的報價')
+    ap.add_argument('--plan', action='store_true', help='雲端接力用：印出 collect、wait 秒數或 done')
     args = ap.parse_args()
+    if args.plan:
+        mode, seconds = plan(now(), yaml.safe_load(Path(args.config).read_text(encoding='utf-8')))
+        print(mode, seconds)
+        return
     sys.stdout.reconfigure(encoding='utf-8')
     Path(args.out).mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', handlers=[

@@ -14,6 +14,7 @@ import collector
 
 class Fake(BaseHTTPRequestHandler):
     count, date, mode = 0, None, 'normal'
+    times = []
 
     def do_GET(self):
         cls = type(self)
@@ -25,7 +26,10 @@ class Fake(BaseHTTPRequestHandler):
             self.wfile.write(b'<html>not json')
             return
         step = n // 8 if cls.mode != 'static' else 0      # 每 4 輪才變動一次
-        row = {'c': '0050', 'd': cls.date or collector.now().strftime('%Y%m%d'), 't': f'10:00:{n % 60:02d}',
+        sec = n % 60
+        if cls.mode == 'jumpy' and n % 3 == 0:
+            sec, step = 0, 99                             # 模擬網站給出比較舊的報價
+        row = {'c': '0050', 'd': cls.date or collector.now().strftime('%Y%m%d'), 't': f'10:00:{sec:02d}',
                'b': f'{90 + step}_89.5_', 'g': '10_20_', 'a': '-', 'f': '-', 'z': '-', 'v': '100'}
         body = json.dumps({'rtcode': '0000', 'msgArray': [row], 'queryTime': {'sysDate': 'x', 'sysTime': 'y'}})
         self.send_response(200)
@@ -45,7 +49,8 @@ class CollectorTest(unittest.TestCase):
         self.db = Path(self.tmp.name) / 't.db'
         self.cfg = {'collector': dict(base_url=f'http://127.0.0.1:{self.server.server_port}', interval_seconds=0.05,
                                       start='00:00', end='23:59', holiday_check='00:00', timeout_seconds=2,
-                                      max_backoff_seconds=0.2, flush_seconds=0.1)}
+                                      retry_delay_seconds=0.01, max_backoff_seconds=0.2, flush_seconds=0.1,
+                                      handoff='07:45', wait_limit_minutes=330, relay_max_hours=14)}
         Fake.count, Fake.date, Fake.mode = 0, None, 'normal'
 
     def tearDown(self):
@@ -83,7 +88,32 @@ class CollectorTest(unittest.TestCase):
         Fake.mode = 'flaky'
         self.run_for(2)
         self.assertEqual(self.q('SELECT COUNT(*) FROM polls WHERE ok=0')[0][0], 4)
+        # 失敗後同一輪立刻重試，不會拉長間隔
+        ts = [r[0] for r in self.q("SELECT ts_ms FROM polls WHERE kind='odd' ORDER BY ts_ms")]
+        self.assertLess(max(b - a for a, b in zip(ts, ts[1:])), 500)
         self.assertGreater(self.q('SELECT MAX(id) FROM polls WHERE ok=1')[0][0], self.q('SELECT MAX(id) FROM polls WHERE ok=0')[0][0])
+
+    def test_older_quotes_are_dropped(self):
+        Fake.mode = 'jumpy'
+        self.run_for(1.5)
+        times = [r[0] for r in self.q("SELECT exch_time FROM snapshots WHERE kind='odd' ORDER BY id")]
+        self.assertEqual(times, sorted(times))
+        self.assertNotIn(99 + 90.0, [r[0] for r in self.q('SELECT bid1_px FROM snapshots')])
+        self.assertGreater(self.q('SELECT SUM(n_stale) FROM polls')[0][0], 0)
+
+    def test_relay_plan(self):
+        self.cfg['collector']['end'] = '13:31'
+        tpe = collector.TPE
+        def p(y, mo, d, h, mi):
+            return collector.plan(collector.datetime(y, mo, d, h, mi, tzinfo=tpe), self.cfg)
+        self.assertEqual(p(2026, 12, 20, 19, 13), ('wait', 330 * 60))      # 週日晚上：開始接力
+        self.assertEqual(p(2026, 12, 21, 6, 13), ('wait', 92 * 60))       # 週一清晨：等到 07:45
+        self.assertEqual(p(2026, 12, 21, 7, 45), ('collect', 0))
+        self.assertEqual(p(2026, 12, 21, 13, 0), ('collect', 0))          # 盤中才啟動也要收
+        self.assertEqual(p(2026, 12, 21, 13, 42), ('done', 0))            # 收盤後
+        self.assertEqual(p(2026, 12, 24, 19, 13), ('wait', 330 * 60))     # 週四晚上
+        self.assertEqual(p(2026, 12, 25, 19, 13), ('done', 0))            # 週五晚上不接力
+        self.assertEqual(p(2026, 12, 26, 10, 0), ('done', 0))             # 週六
 
     def test_server_down(self):
         self.cfg['collector']['base_url'] = 'http://127.0.0.1:9'

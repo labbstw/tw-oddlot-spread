@@ -1,16 +1,22 @@
 name: collect
 
 # 每個交易日收集整股與盤中零股五檔，壓縮後存到 Release "data"。
-# GitHub 排程常會延遲，所以提早啟動，程式會自己等到開盤。
+# GitHub 排程常延遲好幾個小時（2026-12-18 07:47 的排程到 10:46 才執行），所以改成前一晚就啟動接力：
+# 每個執行先問 collector.py --plan，還沒到 07:45 就等待（最多 330 分鐘），時間到觸發下一個執行再結束；
+# 07:45 之後啟動的執行直接收到 13:31。
 on:
   schedule:
-    - cron: '47 23 * * 0-4'   # 台灣 07:47（週一到週五）
-    - cron: '27 0 * * 1-5'    # 台灣 08:27，備援：前一個還在跑就排隊，收盤後啟動會直接結束
-    - cron: '17 2 * * 1-5'    # 台灣 10:17，備援：前面中途失敗時接手
+    - cron: '13 11,13,15,17,19,21 * * 0-4'   # 台灣週日到週四 19:13、21:13、23:13，週一到週五 01:13、03:13、05:13
+    - cron: '43 23 * * 0-4'                  # 台灣週一到週五 07:43
+    - cron: '17 2 * * 1-5'                   # 台灣 10:17，盤中中斷時接手
   workflow_dispatch:
     inputs:
       test_minutes:
-        description: '測試用：立刻收集幾分鐘（留空＝正常收到收盤）'
+        description: '測試用：立刻收集幾分鐘（留空＝依時間自動判斷）'
+        default: ''
+        required: false
+      relay_test:
+        description: '測試接力：填 yes 會等 10 秒後觸發下一個執行'
         default: ''
         required: false
 
@@ -20,6 +26,7 @@ concurrency:
 
 permissions:
   contents: write   # 上傳 Release
+  actions: write    # 接力：觸發下一個執行
 
 jobs:
   collect:
@@ -30,20 +37,40 @@ jobs:
       GH_REPO: ${{ github.repository }}
       PYTHONUNBUFFERED: '1'
       TEST_MINUTES: ${{ github.event.inputs.test_minutes }}
+      RELAY_TEST: ${{ github.event.inputs.relay_test }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
       - run: pip install -r requirements.txt
+
+      - name: 判斷要收集、等待或結束
+        id: plan
+        run: |
+          if [ -n "$TEST_MINUTES" ]; then echo "mode=test" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$RELAY_TEST" = yes ]; then printf 'mode=wait\nseconds=10\n' >> "$GITHUB_OUTPUT"; exit 0; fi
+          read mode seconds < <(python collector.py --plan)
+          echo "台灣時間 $(TZ=Asia/Taipei date '+%F %T')：$mode $seconds" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "seconds=$seconds" >> "$GITHUB_OUTPUT"
+
+      - name: 等待後交棒
+        if: steps.plan.outputs.mode == 'wait'
+        run: |
+          sleep $(( ${{ steps.plan.outputs.seconds }} + 5 ))
+          for i in 1 2 3; do gh workflow run collect.yml --ref "$GITHUB_REF_NAME" && break; sleep 30; done
+
       - run: python test_collector.py
+        if: steps.plan.outputs.mode == 'collect' || steps.plan.outputs.mode == 'test'
 
       - name: 收集（每 30 分鐘先存一次檔）
+        if: steps.plan.outputs.mode == 'collect' || steps.plan.outputs.mode == 'test'
         run: |
           gh release view data >/dev/null 2>&1 || gh release create data --title data --notes "每日報價資料庫（SQLite, gzip）"
           if [ -n "$TEST_MINUTES" ]; then
             python collector.py --minutes "$TEST_MINUTES" --allow-stale &
           else
-            python collector.py --one-day --max-minutes 345 &
+            python collector.py --one-day --max-minutes 350 &
           fi
           pid=$!
           n=0
@@ -57,7 +84,7 @@ jobs:
           wait $pid
 
       - name: 最後存檔
-        if: always()
+        if: always() && (steps.plan.outputs.mode == 'collect' || steps.plan.outputs.mode == 'test')
         run: |
           if ls data/*.db >/dev/null 2>&1; then
             python dbtool.py pack
@@ -66,5 +93,5 @@ jobs:
           python dbtool.py status | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (steps.plan.outputs.mode == 'collect' || steps.plan.outputs.mode == 'test')
         with: {name: log, path: data/collector.log, if-no-files-found: ignore}
