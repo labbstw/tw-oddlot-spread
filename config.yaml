@@ -1,11 +1,10 @@
 # 台股整股 vs 盤中零股 價差偵測 — 設定檔
-# 只做報價紀錄與離線分析，本專案沒有任何登入或下單功能。
+# 只做報價紀錄與離線分析，本專案沒有任何下單功能。金鑰放在 .env 或 GitHub Secrets，不要寫在這裡。
 
 # 最多同時觀察的檔數，超過時啟動會警告，只取前面的檔數
 max_symbols: 10
 
 # code / name / type（etf、stock、preferred）；enabled: false 表示不抓
-# market: tse（上市）或 otc（上櫃），省略時視為 tse
 symbols:
   - {code: "0050",   name: 元大台灣50,     type: etf,       enabled: true}
   - {code: "0056",   name: 元大高股息,     type: etf,       enabled: true}
@@ -21,14 +20,15 @@ symbols:
 
 # 報價收集（台灣時間）
 collector:
-  base_url: https://mis.twse.com.tw/stock/api
-  interval_seconds: 5
+  base_url: https://api.fugle.tw/marketdata/v1.0/stock
+  requests_per_minute: 54     # 免費方案上限 60；每檔要查 2 次，10 檔約 22 秒一輪
   start: "08:58"
   end: "13:31"
   holiday_check: "09:20"      # 到這個時間仍沒有當天報價，就判定休市
-  timeout_seconds: 3
+  timeout_seconds: 5
   retry_delay_seconds: 0.5    # 失敗時同一輪重試一次
-  max_backoff_seconds: 15     # 整股、零股都連續失敗 1 分鐘以上，才放慢到這個間隔
+  rate_limit_wait_seconds: 15 # 被回應「超過次數」（429）時暫停多久
+  max_backoff_seconds: 15     # 連續失敗 20 次以上，才放慢到這個間隔
   # 雲端接力：GitHub 排程常延遲好幾小時，所以前一晚就啟動，每個執行最多等 wait_limit 分鐘就交棒，
   # 到 handoff 時交給新的執行（6 小時上限從頭算），由它收到收盤
   handoff: "07:45"

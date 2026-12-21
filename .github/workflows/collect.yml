@@ -1,6 +1,7 @@
 name: collect
 
-# 每個交易日收集整股與盤中零股五檔，壓縮後存到 Release "data"。
+# 每個交易日用富果行情 API 收集整股與盤中零股五檔，加密後存到 Release "data"。
+# 需要兩個 Secrets：FUGLE_API_KEY（富果行情金鑰）、DATA_PASSWORD（資料檔加密密碼，自己設）。
 # GitHub 排程常延遲好幾個小時（2026-12-18 07:47 的排程到 10:46 才執行），所以改成前一晚就啟動接力：
 # 每個執行先問 collector.py --plan，還沒到 07:45 就等待（最多 330 分鐘），時間到觸發下一個執行再結束；
 # 07:45 之後啟動的執行直接收到 13:31。
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       test_minutes:
-        description: '測試用：立刻收集幾分鐘（留空＝依時間自動判斷）'
+        description: '測試用：立刻收集幾分鐘，不上傳（留空＝依時間自動判斷）'
         default: ''
         required: false
       relay_test:
@@ -46,7 +47,15 @@ jobs:
 
       - name: 判斷要收集、等待或結束
         id: plan
+        env:
+          HAS_SECRETS: ${{ secrets.FUGLE_API_KEY != '' && secrets.DATA_PASSWORD != '' }}
         run: |
+          if [ "$HAS_SECRETS" != true ]; then
+            echo "::warning::還沒設定 FUGLE_API_KEY 或 DATA_PASSWORD，這次不收集"
+            echo "還沒設定 FUGLE_API_KEY 或 DATA_PASSWORD，這次不收集" >> "$GITHUB_STEP_SUMMARY"
+            echo "mode=done" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -n "$TEST_MINUTES" ]; then echo "mode=test" >> "$GITHUB_OUTPUT"; exit 0; fi
           if [ "$RELAY_TEST" = yes ]; then printf 'mode=wait\nseconds=10\n' >> "$GITHUB_OUTPUT"; exit 0; fi
           read mode seconds < <(python collector.py --plan)
@@ -65,8 +74,11 @@ jobs:
 
       - name: 收集（每 30 分鐘先存一次檔）
         if: steps.plan.outputs.mode == 'collect' || steps.plan.outputs.mode == 'test'
+        env:
+          FUGLE_API_KEY: ${{ secrets.FUGLE_API_KEY }}
+          DATA_PASSWORD: ${{ secrets.DATA_PASSWORD }}
         run: |
-          gh release view data >/dev/null 2>&1 || gh release create data --title data --notes "每日報價資料庫（SQLite, gzip）"
+          gh release view data >/dev/null 2>&1 || gh release create data --title data --notes "每日報價資料庫（SQLite, gzip, 加密）"
           if [ -n "$TEST_MINUTES" ]; then
             python collector.py --minutes "$TEST_MINUTES" --allow-stale &
           else
@@ -78,17 +90,21 @@ jobs:
             sleep 10
             n=$((n + 1))
             if [ $((n % 180)) -eq 0 ] && ls data/*.db >/dev/null 2>&1; then
-              (python dbtool.py pack && gh release upload data data/*.db.gz --clobber) || echo "這次存檔失敗，下次再試"
+              (python dbtool.py pack && gh release upload data data/oddlot_*.db.gz.enc --clobber) || echo "這次存檔失敗，下次再試"
             fi
           done
           wait $pid
 
       - name: 最後存檔
         if: always() && (steps.plan.outputs.mode == 'collect' || steps.plan.outputs.mode == 'test')
+        env:
+          DATA_PASSWORD: ${{ secrets.DATA_PASSWORD }}
         run: |
           if ls data/*.db >/dev/null 2>&1; then
             python dbtool.py pack
-            for i in 1 2 3; do gh release upload data data/*.db.gz --clobber && break; sleep 20; done
+            if ls data/oddlot_*.db.gz.enc >/dev/null 2>&1; then
+              for i in 1 2 3; do gh release upload data data/oddlot_*.db.gz.enc --clobber && break; sleep 20; done
+            fi
           fi
           python dbtool.py status | tee -a "$GITHUB_STEP_SUMMARY"
 

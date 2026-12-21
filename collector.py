@@ -1,6 +1,7 @@
-"""每 5 秒記錄整股與盤中零股五檔，五檔或成交有變動才寫入 SQLite。
+"""用富果行情 API 記錄整股與盤中零股五檔，五檔或成交有變動才寫入 SQLite。
 
-資料來源是證交所基本市況報導網站的公開報價，不需登入。本程式沒有任何下單功能。
+每檔的整股和零股連續查詢，兩筆相差很短；免費方案每分鐘 60 次，10 檔約 22 秒一輪。
+金鑰從環境變數或 .env 的 FUGLE_API_KEY 讀取。本程式只讀報價，沒有任何下單功能。
 
   python collector.py              持續執行：非交易時段休眠，每個交易日自動開始
   python collector.py --one-day    只收今天，收盤或休市就結束（雲端排程使用）
@@ -22,48 +23,68 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent
 TPE = timezone(timedelta(hours=8))
-ENDPOINT = {'whole': 'getStockInfo.jsp', 'odd': 'getOddInfo.jsp'}
+KINDS = {'whole': {}, 'odd': {'type': 'oddlot'}}
 BOOK_COLS = [f'{side}{i}_{f}' for side in ('bid', 'ask') for i in range(1, 6) for f in ('px', 'qty')]
-# trial_*：官方網頁沒有公開欄位說明，依欄位行為推定為試算，分析前要再確認
-DATA_COLS = BOOK_COLS + ['last_px', 'last_qty', 'cum_qty', 'trial_flag', 'trial_px', 'trial_qty']
+DATA_COLS = BOOK_COLS + ['last_px', 'last_qty', 'cum_qty', 'trial_flag', 'trial_px', 'trial_qty', 'halted']
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS snapshots(
-  id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, code TEXT NOT NULL, kind TEXT NOT NULL,
-  exch_date TEXT, exch_time TEXT, {', '.join(c + ' REAL' for c in DATA_COLS)});
+  id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, round INTEGER NOT NULL, code TEXT NOT NULL, kind TEXT NOT NULL,
+  exch_date TEXT, exch_us INTEGER, {', '.join(c + ' REAL' for c in DATA_COLS)});
 CREATE INDEX IF NOT EXISTS ix_snap ON snapshots(code, kind, ts_ms);
 CREATE TABLE IF NOT EXISTS polls(
-  id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, kind TEXT NOT NULL, ok INTEGER NOT NULL,
-  latency_ms INTEGER, n_codes INTEGER, server_time TEXT, n_stale INTEGER, error TEXT);
+  id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, round INTEGER NOT NULL, code TEXT NOT NULL, kind TEXT NOT NULL,
+  ok INTEGER NOT NULL, status INTEGER, latency_ms INTEGER, exch_us INTEGER, stale INTEGER, error TEXT);
+CREATE INDEX IF NOT EXISTS ix_poll ON polls(code, kind, ts_ms);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
-SNAP_SQL = (f"INSERT INTO snapshots(ts_ms, code, kind, exch_date, exch_time, {', '.join(DATA_COLS)}) "
-            f"VALUES ({', '.join('?' * (5 + len(DATA_COLS)))})")
-POLL_SQL = ('INSERT INTO polls(ts_ms, kind, ok, latency_ms, n_codes, server_time, n_stale, error) '
-            'VALUES (?,?,?,?,?,?,?,?)')
+SNAP_SQL = (f"INSERT INTO snapshots(ts_ms, round, code, kind, exch_date, exch_us, {', '.join(DATA_COLS)}) "
+            f"VALUES ({', '.join('?' * (6 + len(DATA_COLS)))})")
+POLL_SQL = ('INSERT INTO polls(ts_ms, round, code, kind, ok, status, latency_ms, exch_us, stale, error) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?)')
 log = logging.getLogger('collector')
+
+
+class BadKey(RuntimeError):
+    """金鑰無效，重試沒有用。"""
+
+
+class HttpError(ValueError):
+    def __init__(self, status, text):
+        super().__init__(f'HTTP {status} {text}')
+        self.status = status
 
 
 def now():
     return datetime.now(TPE)
 
 
-def number(text):
-    try:
-        return float(text)
-    except (TypeError, ValueError):
-        return None
+def secret(name):
+    """環境變數優先，其次是專案資料夾的 .env。"""
+    if os.environ.get(name, '').strip():
+        return os.environ[name].strip()
+    env = ROOT / '.env'
+    for line in env.read_text(encoding='utf-8-sig').splitlines() if env.exists() else ():
+        key, sep, value = line.partition('=')
+        if sep and key.strip() == name:
+            return value.strip().strip('"\'')
+    return ''
 
 
-def parse_row(x):
-    """一檔報價轉成 DATA_COLS 順序的值。整股量的單位是張，零股量的單位是股。"""
+def parse_quote(x):
+    """一筆報價轉成 DATA_COLS 順序的值。整股量的單位是張，零股量的單位是股。
+
+    最佳一檔價格 0 代表市價委託（富果文件），照原樣記錄，分析時不可當成成交價。
+    """
     values = []
-    for px_key, qty_key in (('b', 'g'), ('a', 'f')):
-        px = [number(v) for v in (x.get(px_key) or '').split('_')]
-        qty = [number(v) for v in (x.get(qty_key) or '').split('_')]
+    for side in ('bids', 'asks'):
+        levels = x.get(side) or []
         for i in range(5):
-            p = px[i] if i < len(px) else None
-            values += [p, qty[i] if p is not None and i < len(qty) else None]
-    return tuple(values + [number(x.get(k)) for k in ('z', 'tv', 'v', 'ts', 'pz', 'ps')])
+            level = levels[i] if i < len(levels) else {}
+            values += [level.get('price'), level.get('size')]
+    trade, trial = x.get('lastTrade') or {}, x.get('lastTrial') or {}
+    return tuple(values + [
+        trade.get('price'), trade.get('size'), (x.get('total') or {}).get('tradeVolume'), int(bool(x.get('isTrial'))),
+        trial.get('price'), trial.get('size'), int(bool((x.get('tradingHalt') or {}).get('isHalted')))])
 
 
 def load_config(path):
@@ -135,34 +156,38 @@ class Writer(threading.Thread):
 
 
 class Feed:
+    """富果日內行情查詢，並控制呼叫頻率。"""
+
     def __init__(self, cfg, symbols):
         c = cfg['collector']
+        self.key = secret('FUGLE_API_KEY')
+        if not self.key:
+            raise SystemExit('找不到 FUGLE_API_KEY，請設定環境變數或填進 .env')
         self.base, self.timeout = c['base_url'].rstrip('/'), c['timeout_seconds']
+        self.slot = 60 / c['requests_per_minute']
         self.codes = [s['code'] for s in symbols]
-        self.ex_ch = '|'.join(f"{s.get('market', 'tse')}_{s['code']}.tw" for s in symbols)
-        self.sessions = {}
+        self.next_at = time.monotonic()
+        self.session = None
 
-    def reconnect(self, kind):
-        self.sessions.pop(kind, None)
+    def ready_in(self):
+        return max(0, self.next_at - time.monotonic())
 
-    def fetch(self, kind):
-        if kind not in self.sessions:
-            s = requests.Session()
-            s.headers['User-Agent'] = 'Mozilla/5.0'
-            self.sessions[kind] = s
-        # _ 參數和官方網頁一樣帶毫秒時間，避免拿到快取
-        r = self.sessions[kind].get(f'{self.base}/{ENDPOINT[kind]}', timeout=self.timeout, params={
-            'ex_ch': self.ex_ch, 'json': 1, 'delay': 0, '_': int(time.time() * 1000)})
-        r.raise_for_status()
-        try:
-            data = r.json()
-        except ValueError:
-            raise ValueError(f'回應不是 JSON：{r.text[:60]!r}') from None
-        rows = {x['c']: x for x in data.get('msgArray') or [] if x.get('c') in self.codes}
-        if not rows:
-            raise ValueError(f"沒有報價，rtcode={data.get('rtcode')} {data.get('rtmessage')}")
-        q = data.get('queryTime') or {}
-        return rows, f"{q.get('sysDate', '')} {q.get('sysTime', '')}".strip()
+    def fetch(self, code, kind):
+        # 每次呼叫（含重試）都占一格額度，下一檔要等額度補回來才查
+        self.next_at = max(self.next_at, time.monotonic()) + self.slot
+        if self.session is None:
+            self.session = requests.Session()
+            self.session.headers['X-API-KEY'] = self.key
+        r = self.session.get(f'{self.base}/intraday/quote/{code}', params=KINDS[kind], timeout=self.timeout,
+                             allow_redirects=False)      # 不跟隨轉址，避免金鑰送到別的網站
+        if r.status_code == 401:
+            raise BadKey('富果回應 401：FUGLE_API_KEY 無效')
+        if r.status_code != 200:
+            raise HttpError(r.status_code, r.text[:100])
+        x = r.json()
+        if not isinstance(x, dict) or x.get('symbol') != code:
+            raise ValueError('回應內容不是這一檔的報價')
+        return x
 
 
 def at(day, hhmm):
@@ -177,62 +202,73 @@ def wait_until(target):
 
 
 class Collector:
-    """一輪抓整股與零股各一次。失敗會在同一輪重試一次，只寫入比上一筆新、而且有變動的報價。"""
+    """一輪依序查每一檔，同一檔的整股和零股連續查。只寫入比上一筆新、而且有變動的報價。"""
 
     def __init__(self, cfg, symbols, writer, allow_stale):
         self.c, self.writer, self.allow_stale = cfg['collector'], writer, allow_stale
         self.feed = Feed(cfg, symbols)
-        self.today = now().strftime('%Y%m%d')
-        self.last, self.last_time, self.missing = {}, {}, set()
-        self.fail_streak = {k: 0 for k in ENDPOINT}
+        self.today = now().strftime('%Y-%m-%d')
+        self.last, self.last_us, self.warned = {}, {}, set()
+        self.round = self.fails = 0
         self.seen_today = allow_stale
+        self.answered = False       # 伺服器有正常回應過，才可以判定休市
 
-    def poll(self, kind, deadline):
+    def poll(self, code, kind):
         for attempt in (1, 2):
             t0, ts_ms = time.monotonic(), int(time.time() * 1000)
             try:
-                rows, server_time = self.feed.fetch(kind)
+                x = self.feed.fetch(code, kind)
+                us, stale = self.store(code, kind, x)
             except (requests.RequestException, ValueError, TypeError, AttributeError) as e:
-                msg = f'{type(e).__name__}: {e}'
-                self.writer.q.put(('poll', (ts_ms, kind, 0, int((time.monotonic() - t0) * 1000), 0, None, 0,
-                                            msg[:300])))
-                self.feed.reconnect(kind)
-                if attempt == 1 and time.monotonic() + self.c['retry_delay_seconds'] + 1 < deadline:
+                status, msg = getattr(e, 'status', None), f'{type(e).__name__}: {e}'
+                self.record(ts_ms, code, kind, 0, status, t0, None, 0, msg[:300])
+                self.failed(code, kind, status, msg)
+                if attempt == 1 and status not in (403, 404, 429):
+                    self.feed.session = None
                     time.sleep(self.c['retry_delay_seconds'])
                     continue
-                return False, msg
-            # 用收到回應的時間當快照時間：在這之前我們還看不到這筆報價
-            ts_ms = int(time.time() * 1000)
-            stale = self.store(kind, rows, ts_ms)
-            self.writer.q.put(('poll', (ts_ms, kind, 1, int((time.monotonic() - t0) * 1000), len(rows),
-                                        server_time, stale, None)))
-            return True, None
+                return
+            self.record(int(time.time() * 1000), code, kind, 1, 200, t0, us, stale, None)
+            if self.fails >= 20:
+                log.info('已恢復，先前連續失敗 %d 次', self.fails)
+            self.fails, self.answered = 0, True
+            return
 
-    def store(self, kind, rows, ts_ms):
-        stale = 0
-        for code in self.feed.codes:
-            key = (kind, code)
-            if code not in rows:
-                if key not in self.missing:
-                    self.missing.add(key)
-                    log.warning('%s %s 沒有報價', kind, code)
-                continue
-            self.missing.discard(key)
-            x = rows[code]
-            if x.get('d') == self.today:
-                self.seen_today = True
-            elif not self.allow_stale:
-                continue                      # 前一交易日的舊資料，不寫入
-            stamp = (x.get('d') or '', x.get('t') or '')
-            if stamp < self.last_time.get(key, ('', '')):
-                stale += 1                    # 比已收到的還舊（網站不同主機的版本不一致），丟掉
-                continue
-            self.last_time[key] = stamp
-            values = parse_row(x)
-            if self.last.get(key) != values:
-                self.last[key] = values
-                self.writer.q.put(('snap', (ts_ms, code, kind, x.get('d'), x.get('t')) + values))
-        return stale
+    def record(self, ts_ms, code, kind, ok, status, t0, us, stale, error):
+        self.writer.q.put(('poll', (ts_ms, self.round, code, kind, ok, status, int((time.monotonic() - t0) * 1000),
+                                    us, stale, error)))
+
+    def failed(self, code, kind, status, msg):
+        self.fails += 1
+        if status == 404:
+            self.answered = True                  # 文件：代號不存在或非交易日
+        if status == 429:
+            self.feed.next_at = time.monotonic() + self.c['rate_limit_wait_seconds']
+        elif self.fails >= 20:                    # 連續失敗 20 次才放慢，偶發失敗照常查
+            self.feed.next_at = time.monotonic() + self.c['max_backoff_seconds']
+        if status and (code, kind, status) not in self.warned:
+            self.warned.add((code, kind, status))
+            log.warning('%s %s 失敗：%s', code, kind, msg[:200])
+        elif self.fails in (6, 20) or self.fails % 200 == 0:
+            log.warning('連續失敗 %d 次：%s', self.fails, msg[:200])
+
+    def store(self, code, kind, x):
+        """回傳（交易所更新時間，是否為舊報價）。"""
+        values, us, key = parse_quote(x), x.get('lastUpdated'), (code, kind)
+        # 用收到回應的時間當快照時間：在這之前我們還看不到這筆報價
+        ts_ms = int(time.time() * 1000)
+        if x.get('date') == self.today:
+            self.seen_today = True
+        elif not self.allow_stale:
+            return us, 0                          # 前一交易日的資料，不寫入
+        if us is not None:
+            if us < self.last_us.get(key, 0):
+                return us, 1                      # 比已收到的還舊，丟掉
+            self.last_us[key] = us
+        if self.last.get(key) != values:
+            self.last[key] = values
+            self.writer.q.put(('snap', (ts_ms, self.round, code, kind, x.get('date'), us) + values))
+        return us, 0
 
 
 def collect(cfg, symbols, path, end, allow_stale=False):
@@ -241,42 +277,29 @@ def collect(cfg, symbols, path, end, allow_stale=False):
     holiday_at = at(now(), c['holiday_check'])
     path.parent.mkdir(parents=True, exist_ok=True)
     writer = Writer(path, {
-        'started': now().isoformat(timespec='seconds'), 'codes': ','.join(s['code'] for s in symbols),
-        'interval_seconds': str(c['interval_seconds']), 'qty_unit': 'whole=張, odd=股',
-        'run_id': os.environ.get('GITHUB_RUN_ID', 'local')}, c['flush_seconds'])
-    writer.start()
+        'source': 'fugle', 'started': now().isoformat(timespec='seconds'),
+        'codes': ','.join(s['code'] for s in symbols), 'requests_per_minute': str(c['requests_per_minute']),
+        'qty_unit': 'whole=張, odd=股', 'run_id': os.environ.get('GITHUB_RUN_ID', 'local')}, c['flush_seconds'])
     col = Collector(cfg, symbols, writer, allow_stale)
+    writer.start()
     result = 'closed'
     log.info('開始收集 %d 檔，寫入 %s', len(symbols), path)
-    tick = time.monotonic()
     try:
-        while now() < end:
-            if writer.failed:
-                raise RuntimeError(f'寫入執行緒已停止：{writer.failed}')
-            deadline = tick + c['interval_seconds']
-            all_ok = True
-            for kind in ENDPOINT:
-                ok, msg = col.poll(kind, deadline)
-                all_ok &= ok
-                if ok:
-                    if col.fail_streak[kind] >= 3:
-                        log.info('%s 已恢復，先前連續失敗 %d 輪', kind, col.fail_streak[kind])
-                    col.fail_streak[kind] = 0
-                else:
-                    col.fail_streak[kind] += 1
-                    if col.fail_streak[kind] in (3, 12) or col.fail_streak[kind] % 60 == 0:
-                        log.warning('%s 連續失敗 %d 輪：%s', kind, col.fail_streak[kind], msg[:200])
-            # 要抓得到報價才能判定休市，連不上時繼續重試
-            if all_ok and not col.seen_today and now() >= holiday_at:
+        while now() < end and result == 'closed':
+            col.round += 1
+            for code in col.feed.codes:
+                left = (end - now()).total_seconds()
+                time.sleep(max(0, min(col.feed.ready_in(), left)))
+                if now() >= end:
+                    break
+                if writer.failed:
+                    raise RuntimeError(f'寫入執行緒已停止：{writer.failed}')
+                for kind in KINDS:
+                    col.poll(code, kind)
+            # 要有正常回應才能判定休市，連不上時繼續重試
+            if col.answered and not col.seen_today and now() >= holiday_at:
                 log.info('到 %s 仍沒有當天報價，判定休市', c['holiday_check'])
                 result = 'holiday'
-                break
-            # 兩邊都連續失敗 1 分鐘以上才放慢，偶發失敗照常每 5 秒抓
-            wait = c['interval_seconds']
-            if min(col.fail_streak.values()) >= 12:
-                wait = c['max_backoff_seconds']
-            tick = max(tick + wait, time.monotonic())
-            time.sleep(max(0, min(tick - time.monotonic(), (end - now()).total_seconds())))
     finally:
         writer.close()
     if writer.failed:
@@ -303,8 +326,8 @@ def plan(at_time, cfg):
     return 'wait', int(min(left, c['wait_limit_minutes'] * 60))
 
 
-def db_path(out, day):
-    return Path(out) / f"oddlot_{day:%Y%m%d}_{os.environ.get('GITHUB_RUN_ID', 'local')}.db"
+def db_path(out, day, prefix='oddlot'):
+    return Path(out) / f"{prefix}_{day:%Y%m%d}_{os.environ.get('GITHUB_RUN_ID', 'local')}.db"
 
 
 def main():
@@ -331,7 +354,7 @@ def main():
     hard_stop = now() + timedelta(minutes=args.max_minutes) if args.max_minutes else None
 
     if args.minutes:
-        collect(cfg, symbols, db_path(args.out, now()), now() + timedelta(minutes=args.minutes), args.allow_stale)
+        collect(cfg, symbols, db_path(args.out, now(), 'test'), now() + timedelta(minutes=args.minutes), args.allow_stale)
         return
     while True:
         day = now()
@@ -357,3 +380,5 @@ if __name__ == '__main__':
         main()
     except KeyboardInterrupt:
         log.info('手動停止')
+    except BadKey as e:
+        sys.exit(str(e))
