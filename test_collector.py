@@ -210,7 +210,7 @@ class CollectorTest(unittest.TestCase):
 
     def test_writer_failure_is_reported(self):
         with mock.patch.object(collector, 'SNAP_SQL', 'INSERT INTO nope VALUES (?)'), \
-                mock.patch.object(collector.time, 'sleep', lambda s: None):
+                mock.patch.object(collector.time, 'sleep', lambda s: None), self.assertLogs('collector'):
             with self.assertRaises(RuntimeError):
                 self.run_for(3)
 
