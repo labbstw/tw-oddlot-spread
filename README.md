@@ -59,7 +59,7 @@ GitHub Actions（`.github/workflows/collect.yml`）每個交易日 08:58 到 13:
 
 用假伺服器測試：呼叫頻率、超過次數、金鑰無效、零股沒有權限、斷線恢復、休市、寫入失敗、加密與還原等。雲端每天收集前也會先跑一次。
 
-雲端短測：Actions → collect → Run workflow，`test_minutes` 填 2，結果看執行摘要，資料不會上傳。測接力則在 `relay_test` 填 yes。
+雲端短測：Actions → collect → Run workflow，`test_minutes` 填 2，資料存成 `test_` 開頭的檔案，看完要從 Release 刪掉。測接力則在 `relay_test` 填 yes。
 
 ## 資料表
 

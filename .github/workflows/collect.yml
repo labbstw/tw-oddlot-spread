@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       test_minutes:
-        description: '測試用：立刻收集幾分鐘，不上傳（留空＝依時間自動判斷）'
+        description: '測試用：立刻收集幾分鐘，存成 test_ 開頭的檔案（留空＝依時間自動判斷）'
         default: ''
         required: false
       relay_test:
@@ -90,7 +90,7 @@ jobs:
             sleep 10
             n=$((n + 1))
             if [ $((n % 180)) -eq 0 ] && ls data/*.db >/dev/null 2>&1; then
-              (python dbtool.py pack && gh release upload data data/oddlot_*.db.gz.enc --clobber) || echo "這次存檔失敗，下次再試"
+              (python dbtool.py pack && gh release upload data data/*.db.gz.enc --clobber) || echo "這次存檔失敗，下次再試"
             fi
           done
           wait $pid
@@ -102,8 +102,8 @@ jobs:
         run: |
           if ls data/*.db >/dev/null 2>&1; then
             python dbtool.py pack
-            if ls data/oddlot_*.db.gz.enc >/dev/null 2>&1; then
-              for i in 1 2 3; do gh release upload data data/oddlot_*.db.gz.enc --clobber && break; sleep 20; done
+            if ls data/*.db.gz.enc >/dev/null 2>&1; then
+              for i in 1 2 3; do gh release upload data data/*.db.gz.enc --clobber && break; sleep 20; done
             fi
           fi
           python dbtool.py status | tee -a "$GITHUB_STEP_SUMMARY"
