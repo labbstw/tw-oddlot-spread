@@ -57,3 +57,5 @@ assumptions:
   leg_lag_snapshots: 1
   stress_lag_snapshots: 2
   unsold_haircut: 0.97            # 賣不掉的股數以「整股買價 × 此折數」估值
+  odd_fill_price: worst           # worst：零股全部用吃到的最差一檔計價（較保守）；walk：每檔各自計價
+  min_days: 10                    # 少於這麼多個交易日不下結論
